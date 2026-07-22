@@ -344,6 +344,36 @@ static Value *getStoreValueForLoadHelper(Value *SrcVal, unsigned Offset,
     return SrcVal;
   }
 
+  // Extract in the vector domain when both sides are fixed vectors of the same
+  // byte-sized element type and the offset lands on an element boundary. The
+  // generic path below is correct here, but it bitcasts the whole vector to an
+  // integer as wide as the vector itself. That integer is rarely a legal type,
+  // so the value round-trips through memory and, if the result feeds vector
+  // code, is rebuilt one lane at a time. Element index is the byte offset
+  // divided by the element size on both endiannesses -- only the integer
+  // reinterpretation below is endianness-sensitive, and this path skips it.
+  if (auto *SrcVecTy = dyn_cast<FixedVectorType>(SrcVal->getType())) {
+    if (auto *LoadVecTy = dyn_cast<FixedVectorType>(LoadTy)) {
+      Type *EltTy = SrcVecTy->getElementType();
+      uint64_t EltBits = DL.getTypeSizeInBits(EltTy).getFixedValue();
+      if (EltTy == LoadVecTy->getElementType() && EltBits && EltBits % 8 == 0 &&
+          Offset % (EltBits / 8) == 0) {
+        unsigned StartElt = Offset / (EltBits / 8);
+        unsigned NumElts = LoadVecTy->getNumElements();
+        if (StartElt + NumElts <= SrcVecTy->getNumElements()) {
+          if (StartElt == 0 && NumElts == SrcVecTy->getNumElements())
+            return SrcVal;
+          SmallVector<int, 16> Mask;
+          Mask.reserve(NumElts);
+          for (unsigned I = 0; I != NumElts; ++I)
+            Mask.push_back(StartElt + I);
+          return Builder.CreateShuffleVector(
+              SrcVal, PoisonValue::get(SrcVecTy), Mask);
+        }
+      }
+    }
+  }
+
   uint64_t StoreSize =
       (DL.getTypeSizeInBits(SrcVal->getType()).getFixedValue() + 7) / 8;
   uint64_t LoadSize = (DL.getTypeSizeInBits(LoadTy).getFixedValue() + 7) / 8;
